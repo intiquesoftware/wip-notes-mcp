@@ -82,6 +82,12 @@ function extractText(node) {
   if (node.type === 'text') return node.text || ''
   if (node.type === 'hardBreak') return '\n'
   if (!node.content) return ''
+  if (node.type === 'taskItem') {
+    const checked = node.attrs?.checked ? 'x' : ' '
+    const children = node.content.map(extractText).join('').trim()
+    return `[${checked}] ${children}\n`
+  }
+  if (node.type === 'taskList') return node.content.map(extractText).join('')
   const children = node.content.map(extractText).join('')
   const blocks = ['paragraph', 'heading', 'codeBlock', 'blockquote', 'listItem']
   return blocks.includes(node.type) ? children + '\n' : children
@@ -165,6 +171,21 @@ const TOOLS = [
         group_id:       { type: 'string',  description: 'Note group ID. Optional.' },
         include_images: { type: 'boolean', description: 'Fetch and embed page images as base64 data URLs. Defaults to false.' },
         max_images:     { type: 'integer', description: 'Maximum number of images to embed. Defaults to 20.' },
+      },
+    },
+  },
+  {
+    name: 'import_from_file',
+    description: 'Read a local HTML file and create a new note with its content, preserving headings, bold, italic, lists, links, and tables. Use this instead of import_from_url when the file is on disk rather than hosted publicly.',
+    inputSchema: {
+      type: 'object',
+      required: ['notebook_id', 'file_path'],
+      properties: {
+        notebook_id: { type: 'string', description: 'Notebook ID to create the note in.' },
+        file_path:   { type: 'string', description: 'Absolute path to the local HTML file.' },
+        title:       { type: 'string', description: 'Override the note title. Defaults to the <title> tag in the file.' },
+        color:       { type: 'string', description: 'Color label hex. Optional.' },
+        group_id:    { type: 'string', description: 'Note group ID. Optional.' },
       },
     },
   },
@@ -372,6 +393,17 @@ function convertBlockNode(node, imageMap) {
   if (tag === 'p') {
     const inlines = convertInlineChildren(node.childNodes)
     return { type: 'paragraph', content: inlines.length ? inlines : [] }
+  }
+  if (tag === 'ul' && node.getAttribute('data-type') === 'taskList') {
+    const items = node.childNodes
+      .filter((n) => (n.rawTagName || '').toLowerCase() === 'li')
+      .map((li) => {
+        const checked = li.getAttribute('data-checked') === 'true'
+        const div = li.querySelector('div') || li
+        const inlines = convertInlineChildren(div.childNodes)
+        return { type: 'taskItem', attrs: { checked }, content: [{ type: 'paragraph', content: inlines }] }
+      })
+    return items.length ? { type: 'taskList', content: items } : null
   }
   if (tag === 'ul') {
     const items = convertListItems(node.childNodes)
@@ -607,6 +639,31 @@ async function handleTool(name, args) {
         [id, args.notebook_id, groupId, pageTitle, JSON.stringify(tiptapDoc), args.color || '', (maxRow?.m ?? -1) + 1, now, now]
       )
       return { id, title: pageTitle, notebookId: args.notebook_id, notebookName: nb.name, sourceUrl: args.url, createdAt: now, updatedAt: now }
+    }
+
+    case 'import_from_file': {
+      const nb = queryOne('SELECT name FROM folders WHERE id = ?', [args.notebook_id])
+      if (!nb) throw new Error(`Notebook not found: ${args.notebook_id}`)
+      if (!existsSync(args.file_path)) throw new Error(`File not found: ${args.file_path}`)
+      let groupId = null
+      if (args.group_id) {
+        const grp = queryOne('SELECT folder_id FROM note_groups WHERE id = ?', [args.group_id])
+        if (!grp) throw new Error(`Note group not found: ${args.group_id}`)
+        if (grp.folder_id !== args.notebook_id) throw new Error(`Note group ${args.group_id} does not belong to notebook ${args.notebook_id}`)
+        groupId = args.group_id
+      }
+      const rawHtml = readFileSync(args.file_path, 'utf8')
+      const titleMatch = rawHtml.match(/<title[^>]*>([^<]*)<\/title>/i)
+      const fileTitle = args.title || (titleMatch ? titleMatch[1].trim().replace(/\s+/g, ' ') : args.file_path.split('/').pop())
+      const tiptapDoc = htmlToTiptap(rawHtml, null)
+      const maxRow = queryOne('SELECT COALESCE(MAX(sort_order), -1) AS m FROM notes WHERE folder_id = ?', [args.notebook_id])
+      const id = randomUUID()
+      const now = today()
+      execute(
+        'INSERT INTO notes (id, folder_id, group_id, title, content, color, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [id, args.notebook_id, groupId, fileTitle, JSON.stringify(tiptapDoc), args.color || '', (maxRow?.m ?? -1) + 1, now, now]
+      )
+      return { id, title: fileTitle, notebookId: args.notebook_id, notebookName: nb.name, sourceFile: args.file_path, createdAt: now, updatedAt: now }
     }
 
     case 'create_note': {
