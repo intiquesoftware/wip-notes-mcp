@@ -1,0 +1,32 @@
+{
+  "name": "wip-notes-mcp",
+  "version": "0.14.0",
+  "description": "MCP server for WIP Notes — use your notes with any AI assistant",
+  "type": "module",
+  "main": "index.js",
+  "bin": {
+    "wip-notes-mcp": "index.js"
+  },
+  "scripts": {
+    "start": "node index.js"
+  },
+  "keywords": [
+    "mcp",
+    "wip-notes",
+    "claude",
+    "gemini",
+    "chatgpt",
+    "notes",
+    "macos"
+  ],
+  "author": "Intique Software <hello@intiquesoftware.com>",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.10.2",
+    "node-html-parser": "^6.1.13",
+    "sql.js": "^1.14.1"
+  }
+}
