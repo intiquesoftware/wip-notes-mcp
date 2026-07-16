@@ -1,6 +1,6 @@
 {
   "name": "wip-notes-mcp",
-  "version": "0.15.0",
+  "version": "0.15.1",
   "description": "MCP server for WIP Notes — use your notes with any AI assistant",
   "type": "module",
   "main": "index.js",

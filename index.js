@@ -898,7 +898,7 @@ async function handleTool(name, args) {
 // ── MCP Server ────────────────────────────────────────────────────────────────
 
 const server = new Server(
-  { name: 'wip-notes', version: '0.13.0' },
+  { name: 'wip-notes', version: '0.15.1' },
   { capabilities: { tools: {} } }
 )
 
