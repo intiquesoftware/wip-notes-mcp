@@ -391,8 +391,7 @@ function convertBlockNode(node, imageMap) {
     return inlines.length ? { type: 'heading', attrs: { level: parseInt(tag[1]) }, content: inlines } : null
   }
   if (tag === 'p') {
-    const inlines = convertInlineChildren(node.childNodes)
-    return { type: 'paragraph', content: inlines.length ? inlines : [] }
+    return convertParagraphLike(node, imageMap)
   }
   if (tag === 'ul' && node.getAttribute('data-type') === 'taskList') {
     const items = node.childNodes
@@ -425,8 +424,43 @@ function convertBlockNode(node, imageMap) {
   if (BLOCK_PASSTHROUGH.has(tag)) return convertBlockChildren(node.childNodes, imageMap)
 
   // Anything else — treat as paragraph
-  const inlines = convertInlineChildren(node.childNodes)
-  return inlines.length ? { type: 'paragraph', content: inlines } : null
+  return convertParagraphLike(node, imageMap)
+}
+
+// <img> is a block-level node in this doc schema, but real-world HTML very
+// commonly nests it directly inside a <p> (WordPress, doc exports, etc.).
+// convertInlineChildren has no case for it, so it must be pulled out here —
+// otherwise it's silently dropped and replaced by an empty paragraph.
+function convertParagraphLike(node, imageMap) {
+  const children = node.childNodes
+  const hasImg = children.some((n) => (n.rawTagName || '').toLowerCase() === 'img')
+  if (!hasImg) {
+    const inlines = convertInlineChildren(children)
+    return { type: 'paragraph', content: inlines.length ? inlines : [] }
+  }
+
+  const blocks = []
+  let run = []
+  const flushRun = () => {
+    const inlines = convertInlineChildren(run)
+    if (inlines.length) blocks.push({ type: 'paragraph', content: inlines })
+    run = []
+  }
+  for (const child of children) {
+    if ((child.rawTagName || '').toLowerCase() === 'img') {
+      flushRun()
+      const src = child.getAttribute('src')
+      if (src) {
+        const resolvedSrc = imageMap?.get(src) ?? src
+        const alt = child.getAttribute('alt') || ''
+        blocks.push({ type: 'image', attrs: { src: resolvedSrc, alt } })
+      }
+    } else {
+      run.push(child)
+    }
+  }
+  flushRun()
+  return blocks
 }
 
 const FETCH_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
