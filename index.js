@@ -2,12 +2,13 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
-import initSqlJs from 'sql.js'
-import { readFileSync, writeFileSync, existsSync } from 'fs'
+import Database from 'better-sqlite3'
+import { readFileSync, existsSync } from 'fs'
 import { randomUUID } from 'crypto'
 import { homedir } from 'os'
 import { join } from 'path'
 import { htmlToTiptap, buildImageMap, FETCH_UA } from './html-to-tiptap.js'
+import { assertPlainText } from './content-guard.js'
 
 // ── Database path ─────────────────────────────────────────────────────────────
 
@@ -21,58 +22,117 @@ if (!existsSync(DB_PATH)) {
   process.exit(1)
 }
 
-const SQL = await initSqlJs()
+// The WIP Notes app keeps its own better-sqlite3 connection open on this file
+// (rollback journal, foreign_keys ON). Going through SQLite rather than
+// reading and rewriting the whole file means our writes take SQLite's file
+// locks, wait for the app (busy_timeout) instead of overwriting its edits,
+// and touch only the rows they change. Journal mode is left as the app set it.
+const BUSY_TIMEOUT_MS = 5000
 
-// Reload from disk on every call so we always see current app data
+// Fresh connection per call so we always see current app data
 function openDb() {
-  return new SQL.Database(readFileSync(DB_PATH))
+  const db = new Database(DB_PATH, { fileMustExist: true, timeout: BUSY_TIMEOUT_MS })
+  db.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`)
+  db.pragma('foreign_keys = ON')
+  return db
 }
 
-function saveDb(db) {
-  writeFileSync(DB_PATH, Buffer.from(db.export()))
-}
+// ── SQLite helpers ────────────────────────────────────────────────────────────
 
-// ── sql.js helpers ────────────────────────────────────────────────────────────
+// better-sqlite3 rejects undefined; bind it as NULL like sql.js did
+function bindable(params) {
+  return params.map((p) => (p === undefined ? null : p))
+}
 
 function all(db, sql, params = []) {
-  const stmt = db.prepare(sql)
-  stmt.bind(params)
-  const rows = []
-  while (stmt.step()) rows.push(stmt.getAsObject())
-  stmt.free()
-  return rows
+  return db.prepare(sql).all(bindable(params))
 }
 
-function get(db, sql, params = []) {
+function one(db, sql, params = []) {
   return all(db, sql, params)[0] ?? null
+}
+
+function run(db, sql, params = []) {
+  return db.prepare(sql).run(bindable(params))
 }
 
 // Read-only query — opens, reads, closes
 function query(sql, params = []) {
   const db = openDb()
-  const result = all(db, sql, params)
-  db.close()
-  return result
+  try {
+    return all(db, sql, params)
+  } finally {
+    db.close()
+  }
 }
 
 function queryOne(sql, params = []) {
   return query(sql, params)[0] ?? null
 }
 
-// Write query — opens, runs, saves, closes
-function execute(sql, params = []) {
+// Read-only — opens, runs fn(db), closes
+function read(fn) {
   const db = openDb()
-  db.run(sql, params)
-  saveDb(db)
-  db.close()
+  try {
+    return fn(db)
+  } finally {
+    db.close()
+  }
 }
 
-// Multiple writes in one open/save cycle
-function executeMany(fns) {
+// ── Trash ─────────────────────────────────────────────────────────────────────
+
+// The app soft-deletes: trashed rows get a deleted_at timestamp and every app
+// query skips them. Trashing a notebook leaves its notes' deleted_at NULL, and
+// trashing a group leaves its notes' group_id pointing at it (the app's undo
+// relies on both), so a note is live only while it and its notebook are, and
+// it is grouped only while its group is live. Lookups return null for trashed
+// rows, so callers report them as not found.
+
+function liveNotebook(db, id) {
+  return one(db, 'SELECT id, name, color FROM folders WHERE id = ? AND deleted_at IS NULL', [id])
+}
+
+function liveGroup(db, id) {
+  return one(db, `
+    SELECT g.id, g.folder_id, g.name, g.color, g.is_collapsed
+    FROM note_groups g JOIN folders f ON f.id = g.folder_id
+    WHERE g.id = ? AND g.deleted_at IS NULL AND f.deleted_at IS NULL
+  `, [id])
+}
+
+function liveNote(db, id) {
+  return one(db, `
+    SELECT n.id, n.folder_id, n.title, n.content, n.color, n.group_id
+    FROM notes n JOIN folders f ON f.id = n.folder_id
+    WHERE n.id = ? AND n.deleted_at IS NULL AND f.deleted_at IS NULL
+  `, [id])
+}
+
+// A note whose group is trashed reads as ungrouped
+function liveGroupId(db, groupId) {
+  return groupId && liveGroup(db, groupId) ? groupId : null
+}
+
+// Next sort_order slot among live rows, matching the app's own MAX lookups
+function nextSortOrder(db, table, folderId) {
+  const row = folderId === undefined
+    ? one(db, `SELECT COALESCE(MAX(sort_order), -1) AS m FROM ${table} WHERE deleted_at IS NULL`)
+    : one(db, `SELECT COALESCE(MAX(sort_order), -1) AS m FROM ${table} WHERE folder_id = ? AND deleted_at IS NULL`, [folderId])
+  return row.m + 1
+}
+
+// Runs fn(db) in one BEGIN IMMEDIATE transaction: takes the write lock up
+// front (waiting up to busy_timeout while the app holds it), so the reads
+// and row-level writes inside fn see one consistent state. Commits on
+// return, rolls back if fn throws.
+function transact(fn) {
   const db = openDb()
-  fns(db)
-  saveDb(db)
-  db.close()
+  try {
+    return db.transaction(() => fn(db)).immediate()
+  } finally {
+    db.close()
+  }
 }
 
 // ── Content helpers ───────────────────────────────────────────────────────────
@@ -137,12 +197,13 @@ const TOOLS = [
   },
   {
     name: 'get_note',
-    description: 'Get the full content of a note as plain text.',
+    description: 'Get the full content of a note. By default returns flattened plain text; pass raw: true to get the stored TipTap JSON instead, which is the only reliable way to verify a note actually contains rich-text content rather than literal HTML or markdown stored as a string.',
     inputSchema: {
       type: 'object',
       required: ['note_id'],
       properties: {
         note_id: { type: 'string', description: 'Note ID.' },
+        raw: { type: 'boolean', description: 'Return the raw stored content (TipTap JSON string) instead of flattened plain text. Defaults to false.' },
       },
     },
   },
@@ -176,7 +237,7 @@ const TOOLS = [
   },
   {
     name: 'import_from_file',
-    description: 'Read a local HTML file and create a new note with its content, preserving headings, bold, italic, lists, links, and tables. Use this instead of import_from_url when the file is on disk rather than hosted publicly.',
+    description: 'Create a note with RICH formatting — headings, checklists, tables, bold, italic, links. This is the only way to produce a new formatted note: read a local HTML file, preserving headings, bold, italic, lists, links, and tables. Use this instead of import_from_url when the file is on disk rather than hosted publicly, and instead of create_note whenever the note needs more than plain text.',
     inputSchema: {
       type: 'object',
       required: ['notebook_id', 'file_path'],
@@ -190,15 +251,29 @@ const TOOLS = [
     },
   },
   {
+    name: 'update_from_file',
+    description: "Update an EXISTING note with RICH formatting — headings, checklists, tables, bold, italic, links. This is the only way to give an existing note formatted content: read a local HTML file and replace the note's content with it, preserving the note's id, sort order, and creation date (update_note only accepts plain text and would flatten any rich formatting).",
+    inputSchema: {
+      type: 'object',
+      required: ['note_id', 'file_path'],
+      properties: {
+        note_id:   { type: 'string', description: 'Note ID to update.' },
+        file_path: { type: 'string', description: 'Absolute path to the local HTML file.' },
+        title:     { type: 'string', description: "Override the note title. Defaults to the file's <title> tag if present, otherwise the note's existing title is kept." },
+        group_id:  { type: 'string', description: 'Note group ID to reassign. Pass empty string to remove from any group. Omit to leave the current group unchanged.' },
+      },
+    },
+  },
+  {
     name: 'create_note',
-    description: 'Create a new note in a notebook, optionally inside a note group.',
+    description: 'Create a note from PLAIN TEXT (paragraphs separated by newlines). Does NOT accept markdown or HTML — passing either throws an error. For headings, checklists, tables, bold, or links, use import_from_file instead.',
     inputSchema: {
       type: 'object',
       required: ['notebook_id', 'title'],
       properties: {
         notebook_id: { type: 'string', description: 'Notebook ID to create the note in.' },
         title:       { type: 'string', description: 'Note title.' },
-        content:     { type: 'string', description: 'Plain text content. Paragraphs separated by newlines.' },
+        content:     { type: 'string', description: 'Plain text content. Paragraphs separated by newlines. Markdown/HTML is rejected — use import_from_file for rich formatting.' },
         color:       { type: 'string', description: 'Color label hex (e.g. #FF3B30 red, #FF9500 orange, #FFD60A yellow, #34C759 green, #007AFF blue, #AF52DE purple, #8E8E93 gray). Optional.' },
         group_id:    { type: 'string', description: 'Note group ID to place the note into. The group must belong to the same notebook. Optional.' },
       },
@@ -206,14 +281,14 @@ const TOOLS = [
   },
   {
     name: 'update_note',
-    description: "Update a note's title, content, color label, and/or group assignment.",
+    description: "Update a note's title, content, color label, and/or group assignment. The content field is PLAIN TEXT only and replaces existing content — it will flatten any rich formatting the note already has, and passing markdown or HTML throws an error. To update a note with rich content instead, use update_from_file.",
     inputSchema: {
       type: 'object',
       required: ['note_id'],
       properties: {
         note_id:  { type: 'string', description: 'Note ID.' },
         title:    { type: 'string', description: 'New title.' },
-        content:  { type: 'string', description: 'New plain text content. Replaces existing content.' },
+        content:  { type: 'string', description: 'New plain text content. Replaces existing content. Markdown/HTML is rejected — use update_from_file for rich formatting.' },
         color:    { type: 'string', description: 'New color label hex. Pass empty string to remove the label.' },
         group_id: { type: 'string', description: 'Note group ID to assign. Pass empty string to remove from any group (ungroup).' },
       },
@@ -221,7 +296,7 @@ const TOOLS = [
   },
   {
     name: 'delete_note',
-    description: 'Delete a note permanently.',
+    description: "Move a note to the trash, the same way deleting it in the WIP Notes app does. It disappears from every tool but stays in the database.",
     inputSchema: {
       type: 'object',
       required: ['note_id'],
@@ -257,7 +332,7 @@ const TOOLS = [
   },
   {
     name: 'delete_notebook',
-    description: 'Delete a notebook and all its notes permanently.',
+    description: "Move a notebook to the trash, the same way deleting it in the WIP Notes app does. Its notes and groups disappear from every tool along with it but stay in the database.",
     inputSchema: {
       type: 'object',
       required: ['notebook_id'],
@@ -305,7 +380,7 @@ const TOOLS = [
   },
   {
     name: 'delete_note_group',
-    description: 'Delete a note group. Notes in the group remain in the notebook but become ungrouped.',
+    description: "Move a note group to the trash, the same way deleting it in the WIP Notes app does. Its notes stay in the notebook and read as ungrouped.",
     inputSchema: {
       type: 'object',
       required: ['group_id'],
@@ -356,40 +431,54 @@ async function handleTool(name, args) {
                f.created_at as createdAt, f.updated_at as updatedAt,
                COUNT(n.id) as noteCount
         FROM folders f
-        LEFT JOIN notes n ON n.folder_id = f.id
+        LEFT JOIN notes n ON n.folder_id = f.id AND n.deleted_at IS NULL
+        WHERE f.deleted_at IS NULL
         GROUP BY f.id
         ORDER BY f.sort_order ASC
       `).map((r) => ({ ...r, color: r.color || null }))
     }
 
     case 'list_notes': {
-      const folderMap = {}
-      query('SELECT id, name FROM folders').forEach((f) => { folderMap[f.id] = f.name })
       const groupMap = {}
-      query('SELECT id, name FROM note_groups').forEach((g) => { groupMap[g.id] = g.name })
+      query('SELECT id, name FROM note_groups WHERE deleted_at IS NULL').forEach((g) => { groupMap[g.id] = g.name })
+      const select = `
+        SELECT n.id, n.folder_id as notebookId, f.name as notebookName, n.group_id as groupId, n.title, n.color,
+               n.created_at as createdAt, n.updated_at as updatedAt
+        FROM notes n JOIN folders f ON f.id = n.folder_id
+        WHERE n.deleted_at IS NULL AND f.deleted_at IS NULL`
       const notes = args.notebook_id
-        ? query('SELECT id, folder_id as notebookId, group_id as groupId, title, color, created_at as createdAt, updated_at as updatedAt FROM notes WHERE folder_id = ? ORDER BY sort_order ASC', [args.notebook_id])
-        : query('SELECT id, folder_id as notebookId, group_id as groupId, title, color, created_at as createdAt, updated_at as updatedAt FROM notes ORDER BY sort_order ASC')
-      return notes.map((n) => ({
-        ...n,
-        notebookName: folderMap[n.notebookId] || '',
-        groupName: n.groupId ? (groupMap[n.groupId] || '') : null,
-        groupId: n.groupId || null,
-        color: n.color || null,
-      }))
+        ? query(`${select} AND n.folder_id = ? ORDER BY n.sort_order ASC`, [args.notebook_id])
+        : query(`${select} ORDER BY n.sort_order ASC`)
+      return notes.map((n) => {
+        const groupId = n.groupId && n.groupId in groupMap ? n.groupId : null
+        return {
+          ...n,
+          groupName: groupId ? groupMap[groupId] : null,
+          groupId,
+          color: n.color || null,
+        }
+      })
     }
 
     case 'get_note': {
-      const note = queryOne('SELECT id, folder_id as notebookId, title, content, color, created_at as createdAt, updated_at as updatedAt FROM notes WHERE id = ?', [args.note_id])
+      const note = queryOne(`
+        SELECT n.id, n.folder_id as notebookId, f.name as notebookName, n.title, n.content, n.color,
+               n.created_at as createdAt, n.updated_at as updatedAt
+        FROM notes n JOIN folders f ON f.id = n.folder_id
+        WHERE n.id = ? AND n.deleted_at IS NULL AND f.deleted_at IS NULL
+      `, [args.note_id])
       if (!note) throw new Error(`Note not found: ${args.note_id}`)
-      const nb = queryOne('SELECT name FROM folders WHERE id = ?', [note.notebookId])
       return {
         id: note.id,
         title: note.title,
         notebookId: note.notebookId,
-        notebookName: nb?.name || '',
+        notebookName: note.notebookName,
         color: note.color || null,
-        content: contentToText(note.content),
+        // raw: true returns the stored TipTap JSON as-is (self-verification —
+        // a note broken by literal HTML/markdown reads back as flattened
+        // plain text either way, so the flattened form alone can't confirm
+        // a note was actually written correctly)
+        content: args.raw ? note.content : contentToText(note.content),
         createdAt: note.createdAt,
         updatedAt: note.updatedAt,
       }
@@ -398,16 +487,18 @@ async function handleTool(name, args) {
     case 'search_notes': {
       const q = (args.query || '').toLowerCase().trim()
       if (!q) return []
-      const folderMap = {}
-      query('SELECT id, name FROM folders').forEach((f) => { folderMap[f.id] = f.name })
-      return query('SELECT id, folder_id as notebookId, title, content, updated_at as updatedAt FROM notes')
+      return query(`
+        SELECT n.id, n.folder_id as notebookId, f.name as notebookName, n.title, n.content, n.updated_at as updatedAt
+        FROM notes n JOIN folders f ON f.id = n.folder_id
+        WHERE n.deleted_at IS NULL AND f.deleted_at IS NULL
+      `)
         .filter((n) => n.title.toLowerCase().includes(q) || contentToText(n.content).toLowerCase().includes(q))
         .map((n) => {
           const text = contentToText(n.content)
           const idx = text.toLowerCase().indexOf(q)
           return {
             id: n.id, title: n.title,
-            notebookId: n.notebookId, notebookName: folderMap[n.notebookId] || '',
+            notebookId: n.notebookId, notebookName: n.notebookName,
             snippet: idx >= 0 ? '…' + text.slice(Math.max(0, idx - 40), idx + q.length + 60).trim() + '…' : text.slice(0, 100).trim() + '…',
             updatedAt: n.updatedAt,
           }
@@ -415,11 +506,11 @@ async function handleTool(name, args) {
     }
 
     case 'import_from_url': {
-      const nb = queryOne('SELECT name FROM folders WHERE id = ?', [args.notebook_id])
+      const nb = read((db) => liveNotebook(db, args.notebook_id))
       if (!nb) throw new Error(`Notebook not found: ${args.notebook_id}`)
       let groupId = null
       if (args.group_id) {
-        const grp = queryOne('SELECT folder_id FROM note_groups WHERE id = ?', [args.group_id])
+        const grp = read((db) => liveGroup(db, args.group_id))
         if (!grp) throw new Error(`Note group not found: ${args.group_id}`)
         if (grp.folder_id !== args.notebook_id) throw new Error(`Note group ${args.group_id} does not belong to notebook ${args.notebook_id}`)
         groupId = args.group_id
@@ -431,23 +522,26 @@ async function handleTool(name, args) {
       const pageTitle = args.title || (titleMatch ? titleMatch[1].trim().replace(/\s+/g, ' ') : new URL(args.url).hostname)
       const imageMap = args.include_images ? await buildImageMap(rawHtml, args.url, args.max_images ?? 20) : null
       const tiptapDoc = htmlToTiptap(rawHtml, imageMap)
-      const maxRow = queryOne('SELECT COALESCE(MAX(sort_order), -1) AS m FROM notes WHERE folder_id = ?', [args.notebook_id])
+      // The fetch above is async, so it can't sit inside a transaction; the
+      // sort_order slot is claimed in the same transaction as the insert.
       const id = randomUUID()
       const now = today()
-      execute(
-        'INSERT INTO notes (id, folder_id, group_id, title, content, color, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        [id, args.notebook_id, groupId, pageTitle, JSON.stringify(tiptapDoc), args.color || '', (maxRow?.m ?? -1) + 1, now, now]
-      )
+      transact((db) => {
+        run(db,
+          'INSERT INTO notes (id, folder_id, group_id, title, content, color, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          [id, args.notebook_id, groupId, pageTitle, JSON.stringify(tiptapDoc), args.color || '', nextSortOrder(db, 'notes', args.notebook_id), now, now]
+        )
+      })
       return { id, title: pageTitle, notebookId: args.notebook_id, notebookName: nb.name, sourceUrl: args.url, createdAt: now, updatedAt: now }
     }
 
-    case 'import_from_file': {
-      const nb = queryOne('SELECT name FROM folders WHERE id = ?', [args.notebook_id])
+    case 'import_from_file': return transact((db) => {
+      const nb = liveNotebook(db, args.notebook_id)
       if (!nb) throw new Error(`Notebook not found: ${args.notebook_id}`)
       if (!existsSync(args.file_path)) throw new Error(`File not found: ${args.file_path}`)
       let groupId = null
       if (args.group_id) {
-        const grp = queryOne('SELECT folder_id FROM note_groups WHERE id = ?', [args.group_id])
+        const grp = liveGroup(db, args.group_id)
         if (!grp) throw new Error(`Note group not found: ${args.group_id}`)
         if (grp.folder_id !== args.notebook_id) throw new Error(`Note group ${args.group_id} does not belong to notebook ${args.notebook_id}`)
         groupId = args.group_id
@@ -456,120 +550,150 @@ async function handleTool(name, args) {
       const titleMatch = rawHtml.match(/<title[^>]*>([^<]*)<\/title>/i)
       const fileTitle = args.title || (titleMatch ? titleMatch[1].trim().replace(/\s+/g, ' ') : args.file_path.split('/').pop())
       const tiptapDoc = htmlToTiptap(rawHtml, null)
-      const maxRow = queryOne('SELECT COALESCE(MAX(sort_order), -1) AS m FROM notes WHERE folder_id = ?', [args.notebook_id])
       const id = randomUUID()
       const now = today()
-      execute(
+      run(db,
         'INSERT INTO notes (id, folder_id, group_id, title, content, color, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        [id, args.notebook_id, groupId, fileTitle, JSON.stringify(tiptapDoc), args.color || '', (maxRow?.m ?? -1) + 1, now, now]
+        [id, args.notebook_id, groupId, fileTitle, JSON.stringify(tiptapDoc), args.color || '', nextSortOrder(db, 'notes', args.notebook_id), now, now]
       )
       return { id, title: fileTitle, notebookId: args.notebook_id, notebookName: nb.name, sourceFile: args.file_path, createdAt: now, updatedAt: now }
-    }
+    })
 
-    case 'create_note': {
-      const nb = queryOne('SELECT name FROM folders WHERE id = ?', [args.notebook_id])
-      if (!nb) throw new Error(`Notebook not found: ${args.notebook_id}`)
-      let groupId = null
-      let groupName = null
-      if (args.group_id) {
-        const grp = queryOne('SELECT name, folder_id FROM note_groups WHERE id = ?', [args.group_id])
-        if (!grp) throw new Error(`Note group not found: ${args.group_id}`)
-        if (grp.folder_id !== args.notebook_id) throw new Error(`Note group ${args.group_id} does not belong to notebook ${args.notebook_id}`)
-        groupId = args.group_id
-        groupName = grp.name
-      }
-      const maxRow = queryOne('SELECT COALESCE(MAX(sort_order), -1) AS m FROM notes WHERE folder_id = ?', [args.notebook_id])
-      const id = randomUUID()
-      const now = today()
-      execute(
-        'INSERT INTO notes (id, folder_id, group_id, title, content, color, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        [id, args.notebook_id, groupId, args.title, JSON.stringify(textToContent(args.content || '')), args.color || '', (maxRow?.m ?? -1) + 1, now, now]
-      )
-      return { id, title: args.title, notebookId: args.notebook_id, notebookName: nb.name, groupId, groupName, color: args.color || null, createdAt: now, updatedAt: now }
-    }
-
-    case 'update_note': {
-      const note = queryOne('SELECT id, folder_id, title, content, color, group_id FROM notes WHERE id = ?', [args.note_id])
+    case 'update_from_file': return transact((db) => {
+      const note = liveNote(db, args.note_id)
       if (!note) throw new Error(`Note not found: ${args.note_id}`)
-      const now = today()
-      const newTitle   = args.title   !== undefined ? args.title                                   : note.title
-      const newContent = args.content !== undefined ? JSON.stringify(textToContent(args.content))  : note.content
-      const newColor   = args.color   !== undefined ? args.color                                   : note.color
-      let newGroupId   = note.group_id
+      if (!existsSync(args.file_path)) throw new Error(`File not found: ${args.file_path}`)
+      let newGroupId = note.group_id
       if (args.group_id !== undefined) {
         if (args.group_id === '' || args.group_id === null) {
           newGroupId = null
         } else {
-          const grp = queryOne('SELECT folder_id FROM note_groups WHERE id = ?', [args.group_id])
+          const grp = liveGroup(db, args.group_id)
           if (!grp) throw new Error(`Note group not found: ${args.group_id}`)
           if (grp.folder_id !== note.folder_id) throw new Error(`Note group ${args.group_id} does not belong to the note's notebook`)
           newGroupId = args.group_id
         }
       }
-      execute('UPDATE notes SET title = ?, content = ?, color = ?, group_id = ?, updated_at = ? WHERE id = ?', [newTitle, newContent, newColor, newGroupId, now, args.note_id])
-      return { id: args.note_id, title: newTitle, color: newColor || null, groupId: newGroupId || null, updatedAt: now }
+      const rawHtml = readFileSync(args.file_path, 'utf8')
+      const titleMatch = rawHtml.match(/<title[^>]*>([^<]*)<\/title>/i)
+      // Unlike import_from_file's fallback to the file's basename, an update
+      // keeps the note's existing title when neither an override nor a
+      // <title> tag is present — a filename is a worse default than the
+      // title the note already has.
+      const newTitle = args.title || (titleMatch ? titleMatch[1].trim().replace(/\s+/g, ' ') : note.title)
+      const tiptapDoc = htmlToTiptap(rawHtml, null)
+      const now = today()
+      run(db, 'UPDATE notes SET title = ?, content = ?, group_id = ?, updated_at = ? WHERE id = ?', [newTitle, JSON.stringify(tiptapDoc), newGroupId, now, args.note_id])
+      return { id: args.note_id, title: newTitle, groupId: liveGroupId(db, newGroupId), sourceFile: args.file_path, updatedAt: now }
+    })
+
+    case 'create_note': {
+      assertPlainText(args.content)
+      return transact((db) => {
+        const nb = liveNotebook(db, args.notebook_id)
+        if (!nb) throw new Error(`Notebook not found: ${args.notebook_id}`)
+        let groupId = null
+        let groupName = null
+        if (args.group_id) {
+          const grp = liveGroup(db, args.group_id)
+          if (!grp) throw new Error(`Note group not found: ${args.group_id}`)
+          if (grp.folder_id !== args.notebook_id) throw new Error(`Note group ${args.group_id} does not belong to notebook ${args.notebook_id}`)
+          groupId = args.group_id
+          groupName = grp.name
+        }
+        const id = randomUUID()
+        const now = today()
+        run(db,
+          'INSERT INTO notes (id, folder_id, group_id, title, content, color, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          [id, args.notebook_id, groupId, args.title, JSON.stringify(textToContent(args.content || '')), args.color || '', nextSortOrder(db, 'notes', args.notebook_id), now, now]
+        )
+        return { id, title: args.title, notebookId: args.notebook_id, notebookName: nb.name, groupId, groupName, color: args.color || null, createdAt: now, updatedAt: now }
+      })
     }
 
-    case 'delete_note': {
-      if (!queryOne('SELECT id FROM notes WHERE id = ?', [args.note_id])) throw new Error(`Note not found: ${args.note_id}`)
-      execute('DELETE FROM notes WHERE id = ?', [args.note_id])
+    case 'update_note': {
+      assertPlainText(args.content)
+      return transact((db) => {
+        const note = liveNote(db, args.note_id)
+        if (!note) throw new Error(`Note not found: ${args.note_id}`)
+        const now = today()
+        const newTitle   = args.title   !== undefined ? args.title                                   : note.title
+        const newContent = args.content !== undefined ? JSON.stringify(textToContent(args.content))  : note.content
+        const newColor   = args.color   !== undefined ? args.color                                   : note.color
+        let newGroupId   = note.group_id
+        if (args.group_id !== undefined) {
+          if (args.group_id === '' || args.group_id === null) {
+            newGroupId = null
+          } else {
+            const grp = liveGroup(db, args.group_id)
+            if (!grp) throw new Error(`Note group not found: ${args.group_id}`)
+            if (grp.folder_id !== note.folder_id) throw new Error(`Note group ${args.group_id} does not belong to the note's notebook`)
+            newGroupId = args.group_id
+          }
+        }
+        run(db, 'UPDATE notes SET title = ?, content = ?, color = ?, group_id = ?, updated_at = ? WHERE id = ?', [newTitle, newContent, newColor, newGroupId, now, args.note_id])
+        return { id: args.note_id, title: newTitle, color: newColor || null, groupId: liveGroupId(db, newGroupId), updatedAt: now }
+      })
+    }
+
+    case 'delete_note': return transact((db) => {
+      if (!liveNote(db, args.note_id)) throw new Error(`Note not found: ${args.note_id}`)
+      run(db, 'UPDATE notes SET deleted_at = ? WHERE id = ?', [new Date().toISOString(), args.note_id])
       return { deleted: args.note_id }
-    }
+    })
 
-    case 'create_notebook': {
-      const maxRow = queryOne('SELECT COALESCE(MAX(sort_order), -1) AS m FROM folders')
+    case 'create_notebook': return transact((db) => {
       const id = randomUUID()
       const now = today()
-      execute(
+      run(db,
         'INSERT INTO folders (id, name, color, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
-        [id, args.name, args.color || '', (maxRow?.m ?? -1) + 1, now, now]
+        [id, args.name, args.color || '', nextSortOrder(db, 'folders'), now, now]
       )
       return { id, name: args.name, color: args.color || null, createdAt: now }
-    }
+    })
 
-    case 'update_notebook': {
-      const nb = queryOne('SELECT id, name, color FROM folders WHERE id = ?', [args.notebook_id])
+    case 'update_notebook': return transact((db) => {
+      const nb = liveNotebook(db, args.notebook_id)
       if (!nb) throw new Error(`Notebook not found: ${args.notebook_id}`)
       const now = today()
       const newName  = args.name  !== undefined ? args.name  : nb.name
       const newColor = args.color !== undefined ? args.color : nb.color
-      execute('UPDATE folders SET name = ?, color = ?, updated_at = ? WHERE id = ?', [newName, newColor, now, args.notebook_id])
+      run(db, 'UPDATE folders SET name = ?, color = ?, updated_at = ? WHERE id = ?', [newName, newColor, now, args.notebook_id])
       return { id: args.notebook_id, name: newName, color: newColor || null, updatedAt: now }
-    }
+    })
 
-    case 'delete_notebook': {
-      const nb = queryOne('SELECT name FROM folders WHERE id = ?', [args.notebook_id])
+    case 'delete_notebook': return transact((db) => {
+      const nb = liveNotebook(db, args.notebook_id)
       if (!nb) throw new Error(`Notebook not found: ${args.notebook_id}`)
-      execute('DELETE FROM folders WHERE id = ?', [args.notebook_id])
+      run(db, 'UPDATE folders SET deleted_at = ? WHERE id = ?', [new Date().toISOString(), args.notebook_id])
       return { deleted: args.notebook_id, name: nb.name }
-    }
+    })
 
-    case 'move_note': {
-      if (!queryOne('SELECT id FROM notes WHERE id = ?', [args.note_id])) throw new Error(`Note not found: ${args.note_id}`)
-      const nb = queryOne('SELECT name FROM folders WHERE id = ?', [args.notebook_id])
+    case 'move_note': return transact((db) => {
+      if (!liveNote(db, args.note_id)) throw new Error(`Note not found: ${args.note_id}`)
+      const nb = liveNotebook(db, args.notebook_id)
       if (!nb) throw new Error(`Notebook not found: ${args.notebook_id}`)
       let newGroupId = null
       let groupName = null
       if (args.group_id !== undefined && args.group_id !== '') {
-        const grp = queryOne('SELECT name, folder_id FROM note_groups WHERE id = ?', [args.group_id])
+        const grp = liveGroup(db, args.group_id)
         if (!grp) throw new Error(`Note group not found: ${args.group_id}`)
         if (grp.folder_id !== args.notebook_id) throw new Error(`Note group ${args.group_id} does not belong to notebook ${args.notebook_id}`)
         newGroupId = args.group_id
         groupName = grp.name
       }
-      const maxRow = queryOne('SELECT COALESCE(MAX(sort_order), -1) AS m FROM notes WHERE folder_id = ?', [args.notebook_id])
-      execute('UPDATE notes SET folder_id = ?, group_id = ?, sort_order = ? WHERE id = ?', [args.notebook_id, newGroupId, (maxRow?.m ?? -1) + 1, args.note_id])
+      run(db, 'UPDATE notes SET folder_id = ?, group_id = ?, sort_order = ? WHERE id = ?', [args.notebook_id, newGroupId, nextSortOrder(db, 'notes', args.notebook_id), args.note_id])
       return { id: args.note_id, movedTo: args.notebook_id, notebookName: nb.name, groupId: newGroupId, groupName }
-    }
+    })
 
-    case 'move_notes': {
-      const dest = queryOne('SELECT name FROM folders WHERE id = ?', [args.notebook_id])
+    case 'move_notes': return transact((db) => {
+      const dest = liveNotebook(db, args.notebook_id)
       if (!dest) throw new Error(`Destination notebook not found: ${args.notebook_id}`)
 
       let destGroupId = null
       let destGroupName = null
       if (args.group_id !== undefined && args.group_id !== '') {
-        const grp = queryOne('SELECT name, folder_id FROM note_groups WHERE id = ?', [args.group_id])
+        const grp = liveGroup(db, args.group_id)
         if (!grp) throw new Error(`Note group not found: ${args.group_id}`)
         if (grp.folder_id !== args.notebook_id) throw new Error(`Note group ${args.group_id} does not belong to notebook ${args.notebook_id}`)
         destGroupId = args.group_id
@@ -583,10 +707,14 @@ async function handleTool(name, args) {
         throw new Error('Provide at least one filter: note_ids, title_contains, or color.')
       }
 
-      // Build candidate pool from source notebook or all notes
+      // Build candidate pool of live notes from source notebook or all notebooks
+      const select = `
+        SELECT n.id, n.folder_id, n.title, n.color
+        FROM notes n JOIN folders f ON f.id = n.folder_id
+        WHERE n.deleted_at IS NULL AND f.deleted_at IS NULL`
       const pool = args.source_notebook_id
-        ? query('SELECT id, folder_id, title, color FROM notes WHERE folder_id = ?', [args.source_notebook_id])
-        : query('SELECT id, folder_id, title, color FROM notes')
+        ? all(db, `${select} AND n.folder_id = ?`, [args.source_notebook_id])
+        : all(db, select)
 
       const matched = pool.filter((n) => {
         if (n.folder_id === args.notebook_id) return false // already in dest
@@ -598,63 +726,59 @@ async function handleTool(name, args) {
 
       if (matched.length === 0) return { moved: 0, ids: [] }
 
-      const maxRow = queryOne('SELECT COALESCE(MAX(sort_order), -1) AS m FROM notes WHERE folder_id = ?', [args.notebook_id])
-      let nextOrder = (maxRow?.m ?? -1) + 1
+      let nextOrder = nextSortOrder(db, 'notes', args.notebook_id)
 
-      executeMany((db) => {
-        for (const note of matched) {
-          db.run('UPDATE notes SET folder_id = ?, group_id = ?, sort_order = ? WHERE id = ?', [args.notebook_id, destGroupId, nextOrder++, note.id])
-        }
-      })
+      for (const note of matched) {
+        run(db, 'UPDATE notes SET folder_id = ?, group_id = ?, sort_order = ? WHERE id = ?', [args.notebook_id, destGroupId, nextOrder++, note.id])
+      }
 
       return { moved: matched.length, destinationNotebook: dest.name, groupId: destGroupId, groupName: destGroupName, ids: matched.map((n) => n.id) }
-    }
+    })
 
     case 'list_note_groups': {
-      const folderMap = {}
-      query('SELECT id, name FROM folders').forEach((f) => { folderMap[f.id] = f.name })
+      const select = `
+        SELECT g.id, g.folder_id as notebookId, f.name as notebookName, g.name, g.color,
+               g.sort_order as sortOrder, g.is_collapsed as isCollapsed
+        FROM note_groups g JOIN folders f ON f.id = g.folder_id
+        WHERE g.deleted_at IS NULL AND f.deleted_at IS NULL`
       const groups = args.notebook_id
-        ? query("SELECT id, folder_id as notebookId, name, color, sort_order as sortOrder, is_collapsed as isCollapsed FROM note_groups WHERE folder_id = ? AND (deleted_at IS NULL OR deleted_at = '') ORDER BY sort_order ASC", [args.notebook_id])
-        : query("SELECT id, folder_id as notebookId, name, color, sort_order as sortOrder, is_collapsed as isCollapsed FROM note_groups WHERE (deleted_at IS NULL OR deleted_at = '') ORDER BY sort_order ASC")
+        ? query(`${select} AND g.folder_id = ? ORDER BY g.sort_order ASC`, [args.notebook_id])
+        : query(`${select} ORDER BY g.sort_order ASC`)
       return groups.map((g) => ({
         ...g,
-        notebookName: folderMap[g.notebookId] || '',
         color: g.color || null,
         isCollapsed: !!g.isCollapsed,
       }))
     }
 
-    case 'create_note_group': {
-      const nb = queryOne('SELECT name FROM folders WHERE id = ?', [args.notebook_id])
+    case 'create_note_group': return transact((db) => {
+      const nb = liveNotebook(db, args.notebook_id)
       if (!nb) throw new Error(`Notebook not found: ${args.notebook_id}`)
-      const maxRow = queryOne('SELECT COALESCE(MAX(sort_order), -1) AS m FROM note_groups WHERE folder_id = ?', [args.notebook_id])
       const id = randomUUID()
-      execute(
+      run(db,
         'INSERT INTO note_groups (id, folder_id, name, color, sort_order, is_collapsed) VALUES (?, ?, ?, ?, ?, 0)',
-        [id, args.notebook_id, args.name, args.color || '', (maxRow?.m ?? -1) + 1]
+        [id, args.notebook_id, args.name, args.color || '', nextSortOrder(db, 'note_groups', args.notebook_id)]
       )
       return { id, notebookId: args.notebook_id, notebookName: nb.name, name: args.name, color: args.color || null, isCollapsed: false }
-    }
+    })
 
-    case 'update_note_group': {
-      const grp = queryOne('SELECT id, name, color, is_collapsed FROM note_groups WHERE id = ?', [args.group_id])
+    case 'update_note_group': return transact((db) => {
+      const grp = liveGroup(db, args.group_id)
       if (!grp) throw new Error(`Note group not found: ${args.group_id}`)
       const newName        = args.name         !== undefined ? args.name                                : grp.name
       const newColor       = args.color        !== undefined ? args.color                               : grp.color
       const newIsCollapsed = args.is_collapsed !== undefined ? (args.is_collapsed ? 1 : 0)              : grp.is_collapsed
-      execute('UPDATE note_groups SET name = ?, color = ?, is_collapsed = ? WHERE id = ?', [newName, newColor, newIsCollapsed, args.group_id])
+      run(db, 'UPDATE note_groups SET name = ?, color = ?, is_collapsed = ? WHERE id = ?', [newName, newColor, newIsCollapsed, args.group_id])
       return { id: args.group_id, name: newName, color: newColor || null, isCollapsed: !!newIsCollapsed }
-    }
+    })
 
-    case 'delete_note_group': {
-      const grp = queryOne('SELECT name FROM note_groups WHERE id = ?', [args.group_id])
+    case 'delete_note_group': return transact((db) => {
+      const grp = liveGroup(db, args.group_id)
       if (!grp) throw new Error(`Note group not found: ${args.group_id}`)
-      executeMany((db) => {
-        db.run('UPDATE notes SET group_id = NULL WHERE group_id = ?', [args.group_id])
-        db.run('DELETE FROM note_groups WHERE id = ?', [args.group_id])
-      })
+      // Notes keep group_id so the app's undo can regroup them
+      run(db, 'UPDATE note_groups SET deleted_at = ? WHERE id = ?', [new Date().toISOString(), args.group_id])
       return { deleted: args.group_id, name: grp.name }
-    }
+    })
 
     default:
       throw new Error(`Unknown tool: ${name}`)
@@ -664,7 +788,7 @@ async function handleTool(name, args) {
 // ── MCP Server ────────────────────────────────────────────────────────────────
 
 const server = new Server(
-  { name: 'wip-notes', version: '0.15.2' },
+  { name: 'wip-notes', version: '0.16.0' },
   { capabilities: { tools: {} } }
 )
 

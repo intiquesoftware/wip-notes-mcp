@@ -1,12 +1,17 @@
 {
-  "name": "wip-notes-mcp",
-  "version": "0.15.2",
+  "name": "@intiquesoftware/wip-notes-mcp",
+  "version": "0.16.0",
   "description": "MCP server for WIP Notes — use your notes with any AI assistant",
   "type": "module",
   "main": "index.js",
   "bin": {
     "wip-notes-mcp": "index.js"
   },
+  "files": [
+    "index.js",
+    "content-guard.js",
+    "html-to-tiptap.js"
+  ],
   "scripts": {
     "start": "node index.js",
     "test": "node --test"
@@ -22,12 +27,15 @@
   ],
   "author": "Intique Software <hello@intiquesoftware.com>",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.0.0"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.10.2",
-    "node-html-parser": "^6.1.13",
-    "sql.js": "^1.14.1"
+    "better-sqlite3": "^13.0.3",
+    "node-html-parser": "^6.1.13"
   }
 }
