@@ -1,0 +1,30 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.intiquesoftware/wip-notes-mcp",
+  "title": "WIP Notes",
+  "description": "Search, write and organize notes in WIP Notes, the local-first notes app for macOS.",
+  "websiteUrl": "https://www.intiquesoftware.com/wip-notes/",
+  "repository": {
+    "url": "https://github.com/intiquesoftware/wip-notes-mcp",
+    "source": "github"
+  },
+  "version": "0.16.2",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@intiquesoftware/wip-notes-mcp",
+      "version": "0.16.2",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "WIP_NOTES_DB",
+          "description": "Path to the WIP Notes database, if it is not in the default location.",
+          "isRequired": false,
+          "format": "filepath"
+        }
+      ]
+    }
+  ]
+}

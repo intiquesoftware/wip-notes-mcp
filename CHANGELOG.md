@@ -2,6 +2,12 @@
 
 All notable changes to this server are listed here. Versions follow [semver](https://semver.org/).
 
+## [0.16.2] - 2026-12-11
+
+### Added
+- `server.json` and the `mcpName` field, so the server can be listed in the official MCP Registry.
+  No changes to the tools.
+
 ## [0.16.1] - 2026-12-11
 
 ### Changed
