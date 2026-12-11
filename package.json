@@ -1,7 +1,7 @@
 {
   "name": "@intiquesoftware/wip-notes-mcp",
   "version": "0.16.0",
-  "description": "MCP server for WIP Notes — use your notes with any AI assistant",
+  "description": "MCP server for WIP Notes, the local-first notes app for macOS. Use your notes with any AI assistant.",
   "type": "module",
   "main": "index.js",
   "bin": {
@@ -27,6 +27,14 @@
   ],
   "author": "Intique Software <hello@intiquesoftware.com>",
   "license": "MIT",
+  "homepage": "https://www.intiquesoftware.com/wip-notes/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/intiquesoftware/wip-notes-mcp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/intiquesoftware/wip-notes-mcp/issues"
+  },
   "publishConfig": {
     "access": "public"
   },
