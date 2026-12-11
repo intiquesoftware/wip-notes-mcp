@@ -74,6 +74,13 @@ the assistant writes an HTML file and uses `import_from_file` or `update_from_fi
 The database is expected at `~/Library/Application Support/WIP Notes/wip-notes.db`. Set the
 `WIP_NOTES_DB` environment variable to use a different path.
 
+## Try it on Glama
+
+[![WIP Notes MCP server](https://glama.ai/mcp/servers/intiquesoftware/wip-notes-mcp/badges/score.svg)](https://glama.ai/mcp/servers/intiquesoftware/wip-notes-mcp)
+
+See the server's details and score on its
+[Glama listing](https://glama.ai/mcp/servers/intiquesoftware/wip-notes-mcp).
+
 ## Development
 
 ```bash
