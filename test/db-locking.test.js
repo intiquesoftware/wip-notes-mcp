@@ -39,7 +39,8 @@ function createAppDb(path) {
 }
 
 // Another process takes the write lock, edits a row, holds the lock for
-// holdMs, then commits — the way the app's own connection would.
+// holdMs (or until release() when holdMs is null), then commits, the way the
+// app's own connection would.
 function holdWriteLock(holdMs, title) {
   const script = `
     const Database = require(${JSON.stringify(join(ROOT, 'node_modules', 'better-sqlite3'))})
@@ -47,14 +48,16 @@ function holdWriteLock(holdMs, title) {
     db.exec('BEGIN IMMEDIATE')
     db.prepare("UPDATE notes SET title = ? WHERE id = 'app-note'").run(${JSON.stringify(title)})
     process.stdout.write('locked\\n')
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${holdMs})
+    ${holdMs === null
+      ? "require('fs').readSync(0, Buffer.alloc(1))"
+      : `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${holdMs})`}
     db.exec('COMMIT')
     db.close()
   `
-  const child = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'inherit'] })
+  const child = spawn(process.execPath, ['-e', script], { stdio: ['pipe', 'pipe', 'inherit'] })
   const locked = new Promise((resolve) => child.stdout.once('data', resolve))
   const exited = new Promise((resolve) => child.on('exit', resolve))
-  return { locked, exited }
+  return { locked, exited, release: () => child.stdin.end() }
 }
 
 async function call(name, args) {
@@ -101,9 +104,10 @@ test('write waits for a lock held by the app, and both edits survive', async () 
 })
 
 test('write fails cleanly after busy_timeout instead of overwriting the app', async () => {
-  const app = holdWriteLock(7000, 'Held past the timeout')
+  const app = holdWriteLock(null, 'Held past the timeout')
   await app.locked
   const res = await call('update_note', { note_id: 'mcp-note', title: 'Should not land' })
+  app.release()
   await app.exited
 
   assert.equal(res.isError, true)
