@@ -2,6 +2,12 @@
 
 All notable changes to this server are listed here. Versions follow [semver](https://semver.org/).
 
+## [0.16.1] - 2026-12-11
+
+### Changed
+- The npm package now includes the README and links to the WIP Notes website, this repository and the
+  issue tracker. No changes to the tools.
+
 ## [0.16.0] - 2026-11-09
 
 First public source release. Matches the npm package `@intiquesoftware/wip-notes-mcp@0.16.0`.
