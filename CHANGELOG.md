@@ -2,6 +2,12 @@
 
 All notable changes to this server are listed here. Versions follow [semver](https://semver.org/).
 
+## [0.16.3] - 2026-12-11
+
+### Changed
+- Releases are now tested on GitHub and published from there, so npm shows which commit each version
+  was built from. No changes to the tools.
+
 ## [0.16.2] - 2026-12-11
 
 ### Added

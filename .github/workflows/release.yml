@@ -1,7 +1,7 @@
 name: Release
 
-# Pushing a version tag (v1.2.3) tests the code, then publishes it to npm, the MCP Registry and
-# GitHub Releases. Each publish step skips work that is already done, so a failed run can be re-run.
+# Pushing a version tag (v1.2.3) tests the code, then stages it on npm. Once a maintainer
+# approves it there, it is published to the MCP Registry and GitHub Releases. Each publish step skips work that is already done, so a failed run can be re-run.
 # Running it by hand from the Actions tab only tests and does a dry run. Nothing is published.
 on:
   push:
@@ -34,7 +34,7 @@ jobs:
       - run: npm test
       - run: npm pack --dry-run
 
-  npm:
+  stage-npm:
     needs: test
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
@@ -47,19 +47,32 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-      - name: Publish to npm
+      - name: Install an npm version with staged publishing
+        run: npm install -g npm@12.2.3
+      - name: Stage on npm
         run: |
           set -euo pipefail
           url="https://registry.npmjs.org/$(jq -r .name package.json)/$(jq -r .version package.json)"
-          live() { [ "$(curl -s -o /dev/null -w '%{http_code}' "$url")" = 200 ]; }
-          if live; then echo "Already on npm"; exit 0; fi
-          npm publish
-          for _ in $(seq 1 60); do live && exit 0; sleep 10; done
-          echo "npm accepted the package but it is not available after 10 minutes. Re-run this job." >&2
-          exit 1
+          if [ "$(curl -s -o /dev/null -w '%{http_code}' "$url")" = 200 ]; then echo "Already on npm"; exit 0; fi
+          npm stage publish
+          echo "Waiting for approval: npmjs.com, Staged Packages, Approve." >> "$GITHUB_STEP_SUMMARY"
+
+  # A maintainer approves the staged version on npmjs.com with 2FA. If that takes longer than the
+  # wait below, use "Re-run failed jobs" after approving.
+  wait-for-approval:
+    needs: stage-npm
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Wait for the version to go live on npm
+        run: |
+          url="https://registry.npmjs.org/$(jq -r .name package.json)/$(jq -r .version package.json)"
+          until [ "$(curl -s -o /dev/null -w '%{http_code}' "$url")" = 200 ]; do sleep 20; done
+          echo "Live on npm"
 
   registry:
-    needs: npm
+    needs: wait-for-approval
     runs-on: ubuntu-latest
     permissions:
       contents: read

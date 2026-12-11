@@ -1,6 +1,6 @@
 {
   "name": "@intiquesoftware/wip-notes-mcp",
-  "version": "0.16.2",
+  "version": "0.16.3",
   "mcpName": "io.github.intiquesoftware/wip-notes-mcp",
   "description": "MCP server for WIP Notes, the local-first notes app for macOS. Use your notes with any AI assistant.",
   "type": "module",
